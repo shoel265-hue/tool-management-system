@@ -1036,12 +1036,15 @@
                 <div style="font-weight: bold; color: #0f172a; margin-bottom: 2px;">⚡ 공기구 반출 / 반납 / 점검 등록</div>
                 <div class="quick-row">
                     <input type="date" id="quick-trans-date" class="quick-input-balanced" style="width: 145px;">
-                    <select id="quick-trans-item" class="quick-input-balanced" style="flex-grow: 2; min-width: 200px;"></select>
-                    <select id="quick-trans-type" class="quick-input-balanced" style="width: 120px;">
-                        <option value="반출">반출 (-)</option>
+                    <select id="quick-trans-item" onchange="refreshTransferUI()" class="quick-input-balanced" style="flex-grow: 2; min-width: 200px;"></select>
+                    <select id="quick-trans-type" class="quick-input-balanced" style="width: 120px;" onchange="refreshTransferUI()">
+                        <option value="이관">이관 (→ 타팀)</option>
+                        <option value="반출" selected>반출 (-)</option>
                         <option value="반납">반납 (+)</option>
                         <option value="정기점검">정기점검</option>
                     </select>
+                    <select id="quick-trans-toteam" class="quick-input-balanced" style="display:none; width: 150px;"></select>
+                    <input type="number" id="quick-trans-qty" class="quick-input-balanced" style="display:none; width: 90px;" min="1" step="1" value="1" placeholder="수량">
                     <input type="text" id="quick-trans-worker" class="quick-input-balanced" style="flex-grow: 1; min-width: 200px;" placeholder="사용자 / 점검자 / 비고">
                     <button class="btn-action btn-save" style="height: 40px; padding: 0 24px;" onclick="submitQuickTransaction()">✅ 등록</button>
                 </div>
@@ -1060,6 +1063,7 @@
                         🔄 <strong>구분:</strong>
                         <select id="filter-type" class="quick-input-balanced" style="height: 38px; width: 130px;" onchange="renderHistory()">
                             <option value="all">전체</option>
+                            <option value="이관">이관만</option>
                             <option value="반출">반출만</option>
                             <option value="반납">반납만</option>
                             <option value="정기점검">점검만</option>
@@ -1175,6 +1179,7 @@
                         🔄 <strong>구분:</strong>
                         <select id="search-period-type" class="quick-input-balanced" style="width: 120px;">
                             <option value="all">전체</option>
+                            <option value="이관">이관만</option>
                             <option value="반출">반출</option>
                             <option value="반납">반납</option>
                             <option value="정기점검">정기점검</option>
@@ -1663,6 +1668,54 @@
     function newId(prefix) { return prefix + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7); }
     function imgDocId(key) { return String(key).replace(/\//g, '_'); }
     const ALLOWED_STATUS = ['양호', '수리중', '폐기', '정상/손망실(폐기)'];
+
+    // ===== 팀 간 이관 =====
+    function getTransferTeamOptions(corp, fromTeam) {
+        const set = new Set();
+        inventory.forEach(i => { if (i.corp === corp && i.team !== fromTeam) set.add(i.team); });
+        return [...set].sort((a, b) => a.localeCompare(b, 'ko'));
+    }
+    function hasOutgoingTransfer(item) {
+        return historyLogs.some(h => h.type === '이관' && h.code === item.code && h.team === item.team);
+    }
+    function checkReverseTransfer(h) {
+        const src = inventory.find(i => i.code === h.code && i.team === h.team);
+        const dst = inventory.find(i => i.code === h.toCode && i.team === h.toTeam);
+        if (!src) return { ok: false, msg: '⚠️ 원 팀 항목을 찾을 수 없어 회수할 수 없습니다.' };
+        if (!dst) return { ok: false, msg: `⚠️ 받은 팀 항목[${h.toCode}]을 찾을 수 없습니다. (삭제되었을 수 있음)` };
+        if (hasOutgoingTransfer(dst)) return { ok: false, msg: `⚠️ [${h.toTeam}]이 이 공기구를 다시 이관한 기록이 있습니다.\n최신 이관 이력부터 먼저 삭제해 주세요.` };
+        if (dst.qty < h.qty) return { ok: false, msg: `⚠️ [${h.toTeam}] 보유 수량(${dst.qty})이 회수 수량(${h.qty})보다 적어 삭제할 수 없습니다.` };
+        return { ok: true, src, dst };
+    }
+    function reverseTransfer(h, chk) {
+        chk.dst.qty -= h.qty;
+        chk.src.qty += h.qty;
+        if (chk.src.qty > 0 && chk.src.status === '폐기') chk.src.status = '양호';
+        chk.src.transferHistory = (chk.src.transferHistory || []).filter(t => t.linkId !== h.id);
+        chk.dst.transferHistory = (chk.dst.transferHistory || []).filter(t => t.linkId !== h.id);
+        if (chk.dst.transferNotice && chk.dst.transferNotice.linkId === h.id) chk.dst.transferNotice = null;
+    }
+    async function confirmTransferNotice(code) {
+        const item = inventory.find(i => i.code === code);
+        if (!item || !item.transferNotice) return;
+        item.transferNotice = null;
+        await saveData(); renderApp();
+    }
+    function refreshTransferUI() {
+        const isTrans = document.getElementById('quick-trans-type').value === '이관';
+        const teamSel = document.getElementById('quick-trans-toteam');
+        const qtyInput = document.getElementById('quick-trans-qty');
+        teamSel.style.display = isTrans ? '' : 'none';
+        qtyInput.style.display = isTrans ? '' : 'none';
+        if (!isTrans) return;
+        const itemCode = document.getElementById('quick-trans-item').value;
+        const item = inventory.find(i => i.code === itemCode);
+        const opts = item ? getTransferTeamOptions(item.corp, item.team) : [];
+        teamSel.innerHTML = '<option value="">이관 팀 선택</option>' + opts.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('');
+    }
+    function xferBadgeHtml(i) {
+        return `<div style="margin-top:4px;"><span class="status-badge" style="background:#ede9fe;color:#6d28d9;">🔔 [${esc(i.transferNotice.fromTeam)}]에서 ${i.transferNotice.qty}개 이관</span> <button class="btn-action" style="padding:2px 6px; font-size:11px;" onclick="confirmTransferNotice('${jsAttr(i.code)}')">확인</button></div>`;
+    }
 
     function lossDeductQty(h) {
         if (h && typeof h.lossQty === 'number' && h.lossQty > 0) return h.lossQty;
@@ -2258,6 +2311,10 @@
         let newSpec = prompt("규격/사양을 수정하세요:", item.spec); if (newSpec === null) return;
         let newQty = prompt("수량을 수정하세요:", item.qty);
         if (newQty === null) return;
+        if (String(newQty).trim() !== String(item.qty) && (item.transferHistory || []).length) {
+            alert('🔒 팀 간 이관 이력이 있는 공기구는 수량을 직접 수정할 수 없습니다.\n이관/이력 삭제로 수량을 관리해 주세요.');
+            return;
+        }
         if (currentTeamSession !== 'ALL' && String(newQty).trim() !== String(item.qty)) {
             alert('🔒 수량은 관리자만 수정할 수 있습니다.\n수량 변경이 필요하면 관리자에게 문의하세요.');
             newQty = String(item.qty);
@@ -2667,7 +2724,7 @@
 
                             inventory[existingIdx].spec = spec;
                             if (qty !== null) {
-                                inventory[existingIdx].qty = qty;
+                                if (!(inventory[existingIdx].transferHistory || []).length) inventory[existingIdx].qty = qty;
                             }
                             inventory[existingIdx].maker = maker;
                             inventory[existingIdx].date = date;
@@ -2755,6 +2812,48 @@
         renderAllCardsTab();
     }
 
+    async function submitTransfer(item, date, note) {
+        const toTeam = document.getElementById('quick-trans-toteam').value;
+        const qtyStr = document.getElementById('quick-trans-qty').value.trim();
+        if (!toTeam) { alert('이관할 팀을 선택해 주세요.'); return; }
+        if (toTeam === item.team) { alert('같은 팀으로는 이관할 수 없습니다.'); return; }
+        if (!/^\d+$/.test(qtyStr) || parseInt(qtyStr, 10) < 1) { alert('이관 수량은 1 이상의 정수로 입력해 주세요.'); return; }
+        const qty = parseInt(qtyStr, 10);
+        if (qty > item.qty) { alert(`⚠️ 보유 수량(${item.qty})보다 많이 이관할 수 없습니다.`); return; }
+
+        let toCode = prompt('타팀 관리번호를 확인/수정하세요:', getNextAutoCode(toTeam, item.corp));
+        if (toCode === null) return;
+        toCode = toCode.trim();
+        if (!toCode) { alert('관리번호를 입력해 주세요.'); return; }
+        if (toCode.includes('/')) { alert('⚠️ 관리번호에는 "/" 문자를 사용할 수 없습니다.'); return; }
+        if (inventory.some(i => i.code === toCode) || deletedInventoryItems.some(i => i.code === toCode)) {
+            alert(`⚠️ 이미 존재하거나 삭제 보관함에 있는 관리번호입니다: [${toCode}]`);
+            return;
+        }
+
+        const linkId = newId('xfer');
+        item.qty -= qty;
+        if (!item.transferHistory) item.transferHistory = [];
+        item.transferHistory.push({ linkId, type: 'out', date, team: toTeam, code: toCode, qty });
+
+        inventory.push({
+            corp: item.corp, team: toTeam, code: toCode,
+            name: item.name, spec: item.spec, qty, maker: item.maker, date: item.date,
+            status: '양호', lossInfo: null, reportsList: [],
+            transferHistory: [{ linkId, type: 'in', date, team: item.team, code: item.code, qty }],
+            transferNotice: { linkId, fromTeam: item.team, fromCode: item.code, qty, date }
+        });
+
+        historyLogs.push({
+            id: linkId, date, corp: item.corp, team: item.team, type: '이관',
+            code: item.code, name: item.name, qty, toTeam, toCode,
+            worker: note || `[${toTeam}] 이관`
+        });
+
+        await saveData(); renderApp();
+        alert(`✅ [${toTeam}]로 ${qty}개 이관되었습니다. (새 관리번호: ${toCode})`);
+    }
+
     async function submitQuickTransaction() {
         if (isReadOnlyHistoryMode) {
             alert('⚠️ 과거 백업 조회 모드에서는 등록이 차단됩니다.');
@@ -2771,6 +2870,7 @@
         if (!date) { alert('날짜를 선택해 주세요.'); return; }
         if (item.qty <= 0 || item.status === '폐기') { alert('⚠️ 폐기되었거나 수량이 0인 공기구는 등록할 수 없습니다.'); return; }
 
+        if (type === '이관') { await submitTransfer(item, date, worker); return; }
         if (type === '반출' && item.status === '양호') item.status = '수리중';
         if (type === '반납' && item.status === '수리중') item.status = '양호';
 
@@ -2799,7 +2899,11 @@
         document.getElementById('card-maker').innerText = item.maker || '-';
         document.getElementById('card-qty').innerText = item.qty;
         document.getElementById('card-date').innerText = item.date;
-        document.getElementById('card-status').innerText = item.status;
+        const xferLines = (item.transferHistory || []).map(t => t.type === 'out'
+            ? `→ [${esc(t.team)}] ${esc(t.code)} ${t.qty}개 이관 (${esc(t.date)})`
+            : `← [${esc(t.team)}] ${esc(t.code)}에서 ${t.qty}개 이관받음 (${esc(t.date)})`).join('<br>');
+        document.getElementById('card-status').innerHTML = esc(item.status)
+            + (xferLines ? `<div style="margin-top:6px; font-size:12px; color:#6d28d9; font-weight:normal; line-height:1.6;">${xferLines}</div>` : '');
 
         const imgEl = document.getElementById('card-tool-img');
         const noImgEl = document.getElementById('card-no-img');
@@ -3116,6 +3220,8 @@
             alert('⚠️️ 과거 백업 조회 모드에서는 삭제가 차단됩니다.');
             return;
         }
+        const hPre = historyLogs.find(h => h.id === id);
+        if (hPre && hPre.type === '이관') { const chk = checkReverseTransfer(hPre); if (!chk.ok) { alert(chk.msg); return; } reverseTransfer(hPre, chk); }
         const idx = historyLogs.findIndex(h => h.id === id);
         if (idx > -1) {
             const h = historyLogs.splice(idx, 1)[0];
@@ -3169,6 +3275,15 @@
             return;
         }
         const selectedCbs = document.querySelectorAll('.restore-checkbox:checked');
+        for (const cb of selectedCbs) {
+            const hp = deletedHistoryLogs.find(x => x.id === cb.value);
+            if (hp && hp.type === '이관') {
+                const src = inventory.find(i => i.code === hp.code && i.team === hp.team);
+                const dst = inventory.find(i => i.code === hp.toCode && i.team === hp.toTeam);
+                if (!src || !dst) { alert('⚠️ 이관 복원 실패: 원 팀 또는 받은 팀 항목이 없습니다.'); return; }
+                if (src.qty < hp.qty) { alert(`⚠️ 이관 복원 실패: [${hp.team}] 보유 수량(${src.qty})이 부족합니다.`); return; }
+            }
+        }
         if (selectedCbs.length === 0) { alert('복원할 항목을 선택해 주세요.'); return; }
 
         selectedCbs.forEach(cb => {
@@ -3176,6 +3291,14 @@
             if (idx > -1) {
                 const h = deletedHistoryLogs.splice(idx, 1)[0];
                 historyLogs.push(h);
+                if (h.type === '이관') {
+                    const src = inventory.find(i => i.code === h.code && i.team === h.team);
+                    const dst = inventory.find(i => i.code === h.toCode && i.team === h.toTeam);
+                    src.qty -= h.qty; dst.qty += h.qty;
+                    (src.transferHistory = src.transferHistory || []).push({ linkId: h.id, type: 'out', date: h.date, team: h.toTeam, code: h.toCode, qty: h.qty });
+                    (dst.transferHistory = dst.transferHistory || []).push({ linkId: h.id, type: 'in', date: h.date, team: h.team, code: h.code, qty: h.qty });
+                    dst.transferNotice = { linkId: h.id, fromTeam: h.team, fromCode: h.code, qty: h.qty, date: h.date };
+                }
 
                 if (h.type === '손망실') {
                     const item = inventory.find(i => i.code === h.code);
@@ -3388,6 +3511,11 @@
             if (i.status === '수리중') statBadge = `<span class="status-badge status-repair">${esc(i.status)}</span>`;
             else if (i.status === '폐기') statBadge = `<span class="status-badge status-disposed">${esc(i.status)}</span>`;
             else if (i.status === '정상/손망실(폐기)') statBadge = `<span class="status-badge status-partial-loss">${esc(i.status)}</span>`;
+            // 이관 표기: 받은 항목은 상태를 '이관'으로, 보낸 항목은 '이관출고' 표시를 덧붙임
+            const hasXferIn = (i.transferHistory || []).some(t => t.type === 'in');
+            const hasXferOut = (i.transferHistory || []).some(t => t.type === 'out');
+            if (hasXferIn) statBadge = `<span class="status-badge" style="background:#ede9fe;color:#6d28d9;">이관</span>`;
+            if (hasXferOut) statBadge += ` <span class="status-badge" style="background:#fef3c7;color:#92400e;">이관출고</span>`;
 
             let corpBadge = i.corp === '아태' ? '<span class="badge-corp-at">아태</span>' : '<span class="badge-corp-kift">KIFT</span>';
 
@@ -3411,7 +3539,7 @@
                     <td>${i.qty}</td>
                     <td>${esc(i.maker)}</td>
                     <td>${esc(i.date)}</td>
-                    <td>${statBadge}${lossBadges}</td>
+                    <td>${statBadge}${lossBadges}${i.transferNotice ? xferBadgeHtml(i) : ''}</td>
                     <td class="col-action" style="padding-right: 15px;">
                         <div class="action-cell">
                             <button class="btn-edit" onclick="editItem('${jsAttr(i.code)}')">수정</button>
@@ -3446,6 +3574,7 @@
         document.getElementById('dash-repair-items').innerText = filtered.filter(i => i.status === '수리중' || i.status === '정상/손망실(폐기)').length;
 
         renderHistory(); 
+        refreshTransferUI();
         renderAllCardsTab();
         renderPeriodSearch();
     }
@@ -3453,7 +3582,7 @@
     function renderHistory() {
         let filtered = historyLogs;
         let activeTeam = currentTeamSession !== 'ALL' ? currentTeamSession : document.getElementById('filter-team-hist').value;
-        if (activeTeam !== 'ALL') filtered = filtered.filter(h => h.team === activeTeam);
+        if (activeTeam !== 'ALL') filtered = filtered.filter(h => h.team === activeTeam || h.toTeam === activeTeam);
         if (corpFilters.hist !== 'ALL') filtered = filtered.filter(h => h.corp === corpFilters.hist);
         if (selectedHistoryCode) filtered = filtered.filter(h => h.code === selectedHistoryCode);
 
@@ -3468,12 +3597,12 @@
 
         const tbody = document.getElementById('history-body');
         tbody.innerHTML = filtered.map(h => {
-            let badge = h.type === '반출' ? '<span class="badge-out">반출</span>' : (h.type === '반납' ? '<span class="badge-in">반납</span>' : (h.type === '손망실' ? '<span class="badge-loss">손망실</span>' : '<span class="status-badge" style="background:#e0f2fe;color:#0369a1;">점검</span>'));
+            let badge = h.type === '반출' ? '<span class="badge-out">반출</span>' : (h.type === '반납' ? '<span class="badge-in">반납</span>' : (h.type === '손망실' ? '<span class="badge-loss">손망실</span>' : (h.type === '이관' ? '<span class="status-badge" style="background:#ede9fe;color:#6d28d9;">이관</span>' : '<span class="status-badge" style="background:#e0f2fe;color:#0369a1;">점검</span>')));
             let corpBadge = h.corp === '아태' ? '<span class="badge-corp-at">아태</span>' : '<span class="badge-corp-kift">KIFT</span>';
             return `
                 <tr>
                     <td class="checkbox-cell"><input type="checkbox" class="row-checkbox history-checkbox" value="${esc(h.id)}"></td>
-                    <td>${esc(h.date)}</td><td>${corpBadge}</td><td><strong>${esc(h.team)}</strong></td><td>${badge}</td><td>${esc(h.code)}</td><td style="text-align: center; font-weight:bold;">${esc(h.name)}</td><td>${esc(h.worker)}</td>
+                    <td>${esc(h.date)}</td><td>${corpBadge}</td><td>${h.type === '이관' ? `<strong>${esc(h.team)}</strong> → <strong style="color:#6d28d9;">${esc(h.toTeam)}</strong>` : `<strong>${esc(h.team)}</strong>`}</td><td>${badge}</td><td>${esc(h.code)}</td><td style="text-align: center; font-weight:bold;">${esc(h.name)}</td><td>${esc(h.worker)}</td>
                     <td class="col-action" style="padding-right: 15px;">
                         <div class="action-cell"><button class="btn-delete" onclick="deleteHistoryItem('${jsAttr(h.id)}')">삭제</button></div>
                     </td>
@@ -3485,7 +3614,7 @@
     function renderPeriodSearch() {
         let filtered = historyLogs;
         let activeTeam = currentTeamSession !== 'ALL' ? currentTeamSession : document.getElementById('filter-team-period').value;
-        if (activeTeam !== 'ALL') filtered = filtered.filter(h => h.team === activeTeam);
+        if (activeTeam !== 'ALL') filtered = filtered.filter(h => h.team === activeTeam || h.toTeam === activeTeam);
         if (corpFilters.period !== 'ALL') filtered = filtered.filter(h => h.corp === corpFilters.period);
 
         const start = document.getElementById('search-start-date').value;
@@ -3555,12 +3684,17 @@
             alert('⚠️ 과거 백업 조회 모드에서는 삭제가 차단됩니다.');
             return;
         }
+        for (const cb of document.querySelectorAll('.history-checkbox:checked')) {
+            const hp = historyLogs.find(x => x.id === cb.value);
+            if (hp && hp.type === '이관') { const c = checkReverseTransfer(hp); if (!c.ok) { alert(c.msg); return; } }
+        }
         document.querySelectorAll('.history-checkbox:checked').forEach(cb => {
             const idx = historyLogs.findIndex(h => h.id === cb.value);
             if (idx > -1) {
                 const h = historyLogs.splice(idx, 1)[0];
                 h.deletedAt = new Date().toLocaleString();
                 deletedHistoryLogs.push(h);
+                if (h.type === '이관') { const c = checkReverseTransfer(h); if (c.ok) reverseTransfer(h, c); }
 
                 if (h.type === '손망실') {
                     const item = inventory.find(i => i.code === h.code);
